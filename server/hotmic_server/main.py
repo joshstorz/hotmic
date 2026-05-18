@@ -65,7 +65,7 @@ def serve_file(path: str):
     in HOTMIC_ALLOWED_IMAGE_DIRS are allowed; everything else returns 403.
 
     Use from Claude answers like:
-      ![frame](/file?path=/home/jaish/.echoic/frames/abc.jpg)
+      ![frame](/file?path=/path/to/an/allowed/dir/screenshot.jpg)
     """
     from fastapi.responses import Response
     try:
