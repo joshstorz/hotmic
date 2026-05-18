@@ -62,16 +62,26 @@
     font-weight: 600;
     letter-spacing: 0.3px;
   }
-  aside .brand .refresh {
-    margin-left: auto;
-    background: none; border: 1px solid var(--border);
+  aside .brand .icon-btn {
+    background: none;
+    border: 1px solid var(--border);
     color: var(--muted);
     border-radius: 4px;
     padding: 3px 8px;
     font-size: 11px;
     cursor: pointer;
   }
-  aside .brand .refresh:hover { color: var(--text); border-color: var(--accent); }
+  aside .brand .icon-btn:hover { color: var(--text); border-color: var(--accent); }
+  aside .brand .refresh { margin-left: auto; }
+  aside .brand .cancel:hover {
+    color: var(--bad);
+    border-color: var(--bad);
+  }
+  aside .brand .cancel-flash {
+    background: var(--bad);
+    color: var(--bg);
+    border-color: var(--bad);
+  }
 
   aside section {
     border-bottom: 1px solid var(--border);
@@ -335,7 +345,11 @@
   <div class="brand">
     <div class="dot" id="status-dot" title="connected"></div>
     <h1>HotMic</h1>
-    <button class="refresh" id="refresh-btn" title="Refresh sidebar">↻</button>
+    <button class="icon-btn refresh" id="refresh-btn" title="Refresh sidebar">↻</button>
+    <button class="icon-btn cancel" id="cancel-btn"
+            title="Stop any in-progress recording and DISCARD it (don't send to Claude)">
+      ✕ stop
+    </button>
   </div>
 
   <div id="sidebar-panels">
@@ -538,6 +552,23 @@
       await fetch('/sidebar/refresh', {method: 'POST'});
     } catch (e) { /* ignored — refresh is slow, may time out */ }
     await loadSidebar();
+  };
+
+  // ✕ stop — kill any in-progress recording / pending claude call,
+  // discard the audio, no send to Claude.
+  document.getElementById('cancel-btn').onclick = async () => {
+    const btn = document.getElementById('cancel-btn');
+    btn.classList.add('cancel-flash');
+    btn.textContent = 'stopping…';
+    try {
+      const r = await fetch('/cancel', {method: 'POST'});
+      const data = await r.json();
+      console.log('cancel result:', data);
+    } catch (e) { console.warn('cancel failed', e); }
+    setTimeout(() => {
+      btn.classList.remove('cancel-flash');
+      btn.textContent = '✕ stop';
+    }, 1200);
   };
 
   loadInitial().then(() => {
