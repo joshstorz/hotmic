@@ -1,0 +1,12 @@
+# HotMic hotkey binding (Linux + xbindkeys).
+# Append this to your ~/.xbindkeysrc, then reload xbindkeys:
+#   pkill xbindkeys; nohup xbindkeys > /tmp/xbindkeys.log 2>&1 & disown
+
+# Toggle recording — press once to start, again to stop + transcribe + ask.
+"hotmic toggle"
+  Control+Alt + a
+
+# If you have a programmable macropad (e.g. SayoDevice, Stream Deck,
+# Elgato), program one of its keys to send Ctrl+Alt+A. xbindkeys doesn't
+# need to know about the macropad — it just listens for the key combo
+# on the X server.

@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HotMic</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #1a1d24;
+    --panel-hi: #232733;
+    --border: #2a2f3a;
+    --accent: #6ad4dd;
+    --accent-warm: #ffb86b;
+    --text: #e6e6e6;
+    --muted: #9aa3b2;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  header {
+    padding: 18px 24px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+    z-index: 10;
+  }
+  header h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+  }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    transition: background 0.3s;
+  }
+  .dot.idle { background: var(--muted); box-shadow: none; }
+  .dot.error { background: #ff6b6b; box-shadow: 0 0 10px #ff6b6b; }
+  .status {
+    color: var(--muted);
+    font-size: 13px;
+    margin-left: auto;
+  }
+  main {
+    padding: 24px;
+    max-width: 980px;
+    margin: 0 auto;
+  }
+  .empty {
+    color: var(--muted);
+    padding: 40px 0;
+    text-align: center;
+    font-style: italic;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 16px;
+    padding: 18px 20px;
+    transition: transform 0.4s, background 0.4s;
+  }
+  .card.fresh {
+    background: var(--panel-hi);
+    border-color: var(--accent);
+    animation: pop 0.5s ease-out;
+  }
+  @keyframes pop {
+    0%   { transform: scale(0.98); opacity: 0; }
+    100% { transform: scale(1);    opacity: 1; }
+  }
+  .card .meta {
+    color: var(--muted);
+    font-size: 12px;
+    display: flex;
+    gap: 12px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .card .meta .ts { color: var(--accent); }
+  .card .meta .model { color: var(--accent-warm); }
+  .card .q {
+    color: var(--muted);
+    margin-bottom: 12px;
+    border-left: 3px solid var(--accent);
+    padding-left: 12px;
+    font-style: italic;
+  }
+  .card .a {
+    color: var(--text);
+    white-space: pre-wrap;
+    word-wrap: break-word;
+  }
+  .card .tools {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .card .tools .tag {
+    display: inline-block;
+    padding: 2px 8px;
+    margin: 2px 4px 2px 0;
+    background: var(--border);
+    border-radius: 3px;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="dot" id="status-dot" title="connected"></div>
+  <h1>HotMic</h1>
+  <span class="status" id="status-text">listening — press hotmic toggle to ask</span>
+</header>
+<main id="feed">
+  <div class="empty" id="empty">No answers yet. Press your voice-ask hotkey and ask a question.</div>
+</main>
+
+<script>
+  const feed = document.getElementById('feed');
+  const empty = document.getElementById('empty');
+  const dot = document.getElementById('status-dot');
+  const statusText = document.getElementById('status-text');
+  let lastSeenId = 0;
+  let pollErrors = 0;
+
+  function fmtTime(ts) {
+    const d = new Date(ts * 1000);
+    return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  }
+
+  function makeCard(a, isNew) {
+    const card = document.createElement('div');
+    card.className = 'card' + (isNew ? ' fresh' : '');
+    card.id = 'card-' + a.id;
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.innerHTML = `<span class="ts">${fmtTime(a.ts)}</span>` +
+      (a.model ? `<span class="model">${a.model}</span>` : '') +
+      (a.elapsed_seconds ? `<span>${a.elapsed_seconds.toFixed(1)}s</span>` : '');
+    card.appendChild(meta);
+
+    const q = document.createElement('div');
+    q.className = 'q';
+    q.textContent = a.question || '(no question text)';
+    card.appendChild(q);
+
+    const ans = document.createElement('div');
+    ans.className = 'a';
+    ans.textContent = a.answer || '(empty answer)';
+    card.appendChild(ans);
+
+    if (a.tools_used && a.tools_used.length) {
+      const tools = document.createElement('div');
+      tools.className = 'tools';
+      tools.innerHTML = 'tools: ' + a.tools_used.map(t => `<span class="tag">${t}</span>`).join('');
+      card.appendChild(tools);
+    }
+    return card;
+  }
+
+  async function loadInitial() {
+    try {
+      const r = await fetch('/history?limit=20');
+      const data = await r.json();
+      const answers = data.answers || [];
+      if (answers.length === 0) return;
+      empty.remove();
+      // history returns newest-first
+      answers.forEach(a => {
+        feed.appendChild(makeCard(a, false));
+      });
+      lastSeenId = Math.max(...answers.map(a => a.id));
+    } catch (e) {
+      console.error('initial load failed', e);
+    }
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch(`/latest?since_id=${lastSeenId}`);
+      const data = await r.json();
+      pollErrors = 0;
+      dot.classList.remove('error');
+      dot.classList.remove('idle');
+      const newOnes = data.answers || [];
+      if (newOnes.length > 0) {
+        if (document.getElementById('empty')) document.getElementById('empty').remove();
+        newOnes.forEach(a => {
+          // prepend (newest on top)
+          const card = makeCard(a, true);
+          feed.insertBefore(card, feed.firstChild);
+          lastSeenId = Math.max(lastSeenId, a.id);
+        });
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      }
+    } catch (e) {
+      pollErrors++;
+      if (pollErrors > 3) {
+        dot.classList.add('error');
+        statusText.textContent = 'connection lost — is hotmic-server running?';
+      }
+    }
+  }
+
+  loadInitial().then(() => {
+    setInterval(poll, 1500);
+  });
+</script>
+</body>
+</html>

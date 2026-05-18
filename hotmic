@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# hotmic: hotkey-driven voice assistant for the Claude command-line tool.
+#
+# Press hotkey once  → start recording with pw-record
+# Press hotkey again → stop recording, transcribe via hotmic-server,
+#                      pipe transcript to `claude -p` (your subscription),
+#                      POST the answer to the live web page.
+#
+# Bind via xbindkeys (or your platform's hotkey daemon) to whatever key
+# you like. Default: Ctrl+Alt+A.
+
+set -euo pipefail
+
+# --- Config (override via env) ---
+HOTMIC_BASE="${HOTMIC_BASE:-http://127.0.0.1:8002}"
+TRANSCRIBE_URL="$HOTMIC_BASE/transcribe"
+ANSWER_URL="$HOTMIC_BASE/answer"
+HEALTH_URL="$HOTMIC_BASE/health"
+CLAUDE_BIN="${HOTMIC_CLAUDE_BIN:-$HOME/.local/bin/claude}"
+CLAUDE_MODEL="${HOTMIC_MODEL:-sonnet}"
+ALLOWED_TOOLS="${HOTMIC_ALLOWED_TOOLS:-mcp__*,Bash}"
+MAX_TURNS="${HOTMIC_MAX_TURNS:-8}"
+SYSTEM_PROMPT_FILE="${HOTMIC_SYSTEM_PROMPT_FILE:-}"
+
+RECORDING_DIR="${HOTMIC_RECORDING_DIR:-/tmp/hotmic}"
+AUDIO_FILE="$RECORDING_DIR/recording.wav"
+LOCK_FILE="$RECORDING_DIR/recording.lock"
+PID_FILE="$RECORDING_DIR/pid"
+SESSION_FILE="$RECORDING_DIR/last_session_id"
+LOG_DIR="${HOTMIC_LOG_DIR:-$HOME/.hotmic/log}"
+LOG_FILE="$LOG_DIR/hotmic.log"
+NOTIFY_ICON="audio-input-microphone"
+
+NEW_SESSION_REGEX='\b(new session|start over|fresh start|clear context|start fresh|reset session)\b'
+
+DEFAULT_SYSTEM_PROMPT="You are the user's voice-activated assistant. They just asked a
+spoken question and you have access to whatever MCP tools and Bash they
+have configured in Claude Code.
+
+Answer in 2-4 short, conversational sentences. Plain English. If you used
+a tool, say what you found and where. If you cannot answer with the tools
+available, say so briefly.
+
+If the user refers to \"that\" or \"the last one\" or similar, look at
+previous exchanges in this session for context."
+
+mkdir -p "$RECORDING_DIR" "$LOG_DIR"
+
+log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG_FILE"; }
+notify() { notify-send -i "$NOTIFY_ICON" "HotMic" "$1" -t 1500 2>/dev/null || true; }
+
+cleanup_stale() {
+    pkill -9 -f "pw-record.*${AUDIO_FILE}" 2>/dev/null || true
+}
+
+start_recording() {
+    if [[ -f "$LOCK_FILE" ]]; then return; fi
+    cleanup_stale
+    rm -f "$AUDIO_FILE"
+    touch "$LOCK_FILE"
+    log "start"
+    notify "🎙 Recording question..."
+    pw-record --rate 16000 --channels 1 --format s16 "$AUDIO_FILE" &>/dev/null &
+    echo $! > "$PID_FILE"
+}
+
+stop_recording_and_ask() {
+    if [[ ! -f "$LOCK_FILE" ]]; then return; fi
+
+    local pid
+    pid=$(cat "$PID_FILE" 2>/dev/null || echo "")
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -INT "$pid" 2>/dev/null || true
+        for _ in 1 2 3; do
+            kill -0 "$pid" 2>/dev/null || break
+        done
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    rm -f "$LOCK_FILE" "$PID_FILE"
+
+    local padded="$RECORDING_DIR/recording_padded.wav"
+    if ffmpeg -y -i "$AUDIO_FILE" -af "apad=pad_dur=0.5" -ar 16000 -ac 1 "$padded" 2>/dev/null; then
+        mv "$padded" "$AUDIO_FILE"
+    fi
+
+    if [[ ! -f "$AUDIO_FILE" ]] || [[ $(stat -c%s "$AUDIO_FILE") -lt 1000 ]]; then
+        notify "Too short, ignored"
+        rm -f "$AUDIO_FILE"
+        return
+    fi
+
+    notify "Transcribing..."
+
+    if ! curl -sf --max-time 1 "$HEALTH_URL" >/dev/null 2>&1; then
+        notify "hotmic-server unreachable at $HOTMIC_BASE"
+        log "server health failed"
+        rm -f "$AUDIO_FILE"
+        return
+    fi
+
+    local tx_response question
+    tx_response=$(curl -sf --max-time 60 -X POST \
+        -F "file=@${AUDIO_FILE};type=audio/wav" \
+        "$TRANSCRIBE_URL") || {
+        notify "Transcription failed"
+        log "transcribe failed"
+        rm -f "$AUDIO_FILE"
+        return
+    }
+    question=$(echo "$tx_response" | python3 -c \
+        "import sys,json; print(json.loads(sys.stdin.read()).get('text','').strip())")
+    rm -f "$AUDIO_FILE"
+
+    if [[ -z "$question" ]]; then
+        notify "Nothing heard"
+        return
+    fi
+    log "question: $question"
+
+    # Session continuation: --resume the last session by default.
+    # Trigger phrases reset to a fresh session.
+    local resume_args=()
+    if [[ "${question,,}" =~ $NEW_SESSION_REGEX ]]; then
+        log "user requested NEW session"
+        rm -f "$SESSION_FILE"
+        notify "Starting fresh session: ${question:0:50}..."
+    elif [[ -f "$SESSION_FILE" ]]; then
+        local prev_sid
+        prev_sid=$(cat "$SESSION_FILE")
+        if [[ -n "$prev_sid" ]]; then
+            resume_args=(--resume "$prev_sid")
+            notify "Continuing (${CLAUDE_MODEL}): ${question:0:50}..."
+        else
+            notify "Asking (${CLAUDE_MODEL}): ${question:0:50}..."
+        fi
+    else
+        notify "Asking (${CLAUDE_MODEL}): ${question:0:50}..."
+    fi
+
+    # System prompt: from file if set, else default.
+    local system_prompt
+    if [[ -n "$SYSTEM_PROMPT_FILE" ]] && [[ -f "$SYSTEM_PROMPT_FILE" ]]; then
+        system_prompt=$(cat "$SYSTEM_PROMPT_FILE")
+    else
+        system_prompt="$DEFAULT_SYSTEM_PROMPT"
+    fi
+
+    # Build the --allowedTools args from the comma-separated list.
+    local allow_args=()
+    IFS=',' read -ra TOOLS <<< "$ALLOWED_TOOLS"
+    for t in "${TOOLS[@]}"; do
+        t="${t# }"; t="${t% }"
+        [[ -n "$t" ]] && allow_args+=(--allowedTools "$t")
+    done
+
+    local t_start=$(date +%s.%N)
+    local claude_output
+    claude_output=$(unset CLAUDECODE; "$CLAUDE_BIN" \
+        -p "$system_prompt
+
+User question: $question" \
+        --model "$CLAUDE_MODEL" \
+        --output-format json \
+        --max-turns "$MAX_TURNS" \
+        "${resume_args[@]}" \
+        "${allow_args[@]}" \
+        2>>"$LOG_FILE") || {
+        notify "Claude CLI failed (see $LOG_FILE)"
+        log "claude failed"
+        return
+    }
+    local t_end=$(date +%s.%N)
+    local elapsed=$(echo "$t_end - $t_start" | bc -l)
+
+    # Parse answer + session id + tool names from Claude's JSON output.
+    local answer sid tools_used
+    answer=$(echo "$claude_output" | python3 -c "
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict):
+        print(data.get('result') or data.get('content') or json.dumps(data, indent=2))
+    else:
+        print(json.dumps(data, indent=2))
+except Exception:
+    print(sys.stdin.read())
+")
+    sid=$(echo "$claude_output" | python3 -c "
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    print(data.get('session_id') or data.get('sessionId') or '')
+except Exception:
+    print('')
+" || echo "")
+    if [[ -n "$sid" ]]; then
+        echo -n "$sid" > "$SESSION_FILE"
+        log "saved session_id=$sid"
+    fi
+    tools_used=$(echo "$claude_output" | python3 -c "
+import sys, json, re
+try:
+    raw = sys.stdin.read()
+    names = sorted(set(re.findall(r'mcp__[a-zA-Z0-9_]+', raw)))[:8]
+    print(json.dumps(names))
+except Exception:
+    print('[]')
+")
+
+    # POST to the page.
+    curl -sf -X POST \
+        --data-urlencode "question=$question" \
+        --data-urlencode "answer=$answer" \
+        --data-urlencode "model=$CLAUDE_MODEL" \
+        --data-urlencode "tools_used=$tools_used" \
+        --data-urlencode "elapsed_seconds=$elapsed" \
+        "$ANSWER_URL" >/dev/null || {
+        notify "Failed to POST answer"
+        log "POST failed"
+        return
+    }
+
+    notify "Answer ready — see HotMic page"
+}
+
+case "${1:-}" in
+    start) start_recording ;;
+    stop) stop_recording_and_ask ;;
+    toggle)
+        if [[ -f "$LOCK_FILE" ]]; then
+            stop_recording_and_ask
+        else
+            start_recording
+        fi
+        ;;
+    *)
+        echo "Usage: hotmic {start|stop|toggle}"
+        echo ""
+        echo "Press once to start recording, press again to stop, transcribe,"
+        echo "ask Claude (via the 'claude' CLI), and post the answer to the"
+        echo "live page at $HOTMIC_BASE/"
+        echo ""
+        echo "Env overrides (see project README for the full list):"
+        echo "  HOTMIC_BASE          server URL  (default: $HOTMIC_BASE)"
+        echo "  HOTMIC_MODEL         claude model (default: $CLAUDE_MODEL)"
+        echo "  HOTMIC_ALLOWED_TOOLS comma-separated allowedTools (default: $ALLOWED_TOOLS)"
+        exit 1
+        ;;
+esac

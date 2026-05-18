@@ -1,0 +1,27 @@
+[Unit]
+Description=HotMic server — voice assistant page + Whisper backend
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/hotmic/server
+ExecStart=%h/.local/bin/uv run python -m hotmic_server.main
+Restart=on-failure
+RestartSec=10
+
+# Pass through GPU env so faster-whisper finds CUDA.
+PassEnvironment=DISPLAY XAUTHORITY XDG_RUNTIME_DIR PULSE_SERVER
+
+# Set defaults — override in ~/.config/hotmic/env.conf if you want.
+Environment=HOTMIC_TRANSCRIBE_BACKEND=local
+Environment=HOTMIC_WHISPER_MODEL=large-v3-turbo
+Environment=HOTMIC_WHISPER_DEVICE=cuda
+Environment=HOTMIC_WHISPER_COMPUTE_TYPE=float16
+EnvironmentFile=-%h/.config/hotmic/env.conf
+
+StandardOutput=append:%h/.hotmic/log/server.log
+StandardError=append:%h/.hotmic/log/server.log
+
+[Install]
+WantedBy=default.target
