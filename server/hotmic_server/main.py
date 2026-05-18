@@ -96,6 +96,45 @@ async def transcribe_endpoint(file: UploadFile = File(...)) -> JSONResponse:
 
 # --- Answers ---
 
+def _log_paths() -> dict:
+    base = Path(os.path.expanduser(os.environ.get("HOTMIC_LOG_DIR", "~/.hotmic/log")))
+    return {
+        "hotmic":    base / "hotmic.log",
+        "server":    base / "server.log",
+    }
+
+
+@app.get("/logs-viewer")
+def logs_viewer():
+    return FileResponse(STATIC_DIR / "logs.html")
+
+
+@app.get("/logs")
+def logs(file: str = "hotmic", lines: int = 300) -> JSONResponse:
+    paths = _log_paths()
+    if file not in paths:
+        return JSONResponse({"error": f"unknown log: {file}",
+                             "available": list(paths.keys())}, status_code=404)
+    p = paths[file]
+    if not p.exists():
+        return JSONResponse({"file": file, "path": str(p),
+                             "exists": False, "content": ""})
+    try:
+        with p.open("rb") as f:
+            f.seek(0, 2)
+            end = f.tell()
+            f.seek(max(0, end - 1_000_000))
+            raw = f.read()
+        text = raw.decode("utf-8", errors="replace")
+        tail = "\n".join(text.splitlines()[-lines:])
+    except OSError as e:
+        return JSONResponse({"file": file, "error": str(e)}, status_code=500)
+    return JSONResponse({
+        "file": file, "path": str(p), "exists": True,
+        "content": tail, "lines_returned": len(tail.splitlines()),
+    })
+
+
 @app.post("/cancel")
 def cancel() -> JSONResponse:
     """Abort any in-progress hotmic recording — kill pw-record + the

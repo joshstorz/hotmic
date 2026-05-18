@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Echoic — Logs</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #7d8590;
+    --accent: #58a6ff;
+    --accent-warm: #f0883e;
+    --bad: #f85149;
+    --good: #56d364;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  header h1 {
+    margin: 0; font-size: 15px; font-weight: 600;
+  }
+  .tabs {
+    display: flex;
+    gap: 4px;
+    margin-left: 12px;
+  }
+  .tabs button {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    padding: 5px 12px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .tabs button:hover { color: var(--text); }
+  .tabs button.active {
+    background: var(--accent);
+    color: var(--bg);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .toolbar {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .toolbar label { cursor: pointer; }
+  .toolbar input[type=number] {
+    width: 70px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 3px 6px;
+    border-radius: 3px;
+    font: inherit;
+  }
+  .toolbar button {
+    background: none;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    border-radius: 4px;
+    padding: 4px 10px;
+    cursor: pointer;
+    font: inherit;
+  }
+  .toolbar button:hover { color: var(--text); border-color: var(--accent); }
+  pre {
+    flex: 1;
+    margin: 0;
+    padding: 16px 20px;
+    overflow: auto;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .meta {
+    padding: 6px 20px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    display: flex;
+    gap: 16px;
+  }
+  .meta .err { color: var(--bad); font-weight: 600; }
+  .meta .ok { color: var(--good); }
+</style>
+</head>
+<body>
+<header>
+  <h1>📜 Logs</h1>
+  <div class="tabs" id="tabs"></div>
+  <div class="toolbar">
+    <label>Last
+      <input type="number" id="lines" value="300" min="50" max="3000" step="50">
+      lines
+    </label>
+    <label>
+      <input type="checkbox" id="autorefresh" checked> auto-refresh (2s)
+    </label>
+    <button id="refresh-btn">↻ refresh</button>
+    <button id="copy-btn">copy</button>
+  </div>
+</header>
+
+<pre id="content">Loading...</pre>
+
+<div class="meta">
+  <span id="meta-path">—</span>
+  <span id="meta-lines">—</span>
+  <span id="meta-status">—</span>
+</div>
+
+<script>
+  const LOGS = ['hotmic', 'server'];
+  let currentLog = 'hotmic';
+  let refreshTimer = null;
+
+  function renderTabs() {
+    const t = document.getElementById('tabs');
+    t.innerHTML = '';
+    LOGS.forEach(name => {
+      const b = document.createElement('button');
+      b.textContent = name;
+      if (name === currentLog) b.classList.add('active');
+      b.onclick = () => {
+        currentLog = name;
+        renderTabs();
+        load();
+      };
+      t.appendChild(b);
+    });
+  }
+
+  async function load() {
+    const lines = document.getElementById('lines').value || 300;
+    try {
+      const r = await fetch(`/assistant/logs?file=${currentLog}&lines=${lines}`);
+      const data = await r.json();
+      const pre = document.getElementById('content');
+      if (data.error) {
+        pre.textContent = '⚠ ' + data.error;
+        document.getElementById('meta-status').textContent = 'error';
+        document.getElementById('meta-status').className = 'err';
+      } else {
+        // Preserve scroll-to-bottom if user is already at bottom.
+        const wasAtBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 50;
+        pre.textContent = data.content || '(empty)';
+        if (wasAtBottom) pre.scrollTop = pre.scrollHeight;
+        document.getElementById('meta-path').textContent = data.path || '';
+        document.getElementById('meta-lines').textContent =
+          (data.lines_returned ?? 0) + ' lines';
+        document.getElementById('meta-status').textContent =
+          new Date().toLocaleTimeString();
+        document.getElementById('meta-status').className = 'ok';
+      }
+    } catch (e) {
+      document.getElementById('meta-status').textContent = 'fetch failed: ' + e;
+      document.getElementById('meta-status').className = 'err';
+    }
+  }
+
+  function startAutoRefresh() {
+    stopAutoRefresh();
+    if (document.getElementById('autorefresh').checked) {
+      refreshTimer = setInterval(load, 2000);
+    }
+  }
+  function stopAutoRefresh() {
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+  }
+
+  document.getElementById('refresh-btn').onclick = load;
+  document.getElementById('autorefresh').onchange = startAutoRefresh;
+  document.getElementById('lines').onchange = load;
+  document.getElementById('copy-btn').onclick = async () => {
+    const text = document.getElementById('content').textContent;
+    try { await navigator.clipboard.writeText(text); } catch (e) {}
+    const btn = document.getElementById('copy-btn');
+    btn.textContent = 'copied!';
+    setTimeout(() => btn.textContent = 'copy', 1200);
+  };
+
+  renderTabs();
+  load();
+  startAutoRefresh();
+
+  // Scroll to bottom on first load.
+  document.getElementById('content').scrollTop = 99999999;
+</script>
+</body>
+</html>
