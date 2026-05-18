@@ -127,6 +127,50 @@
     font-style: italic;
     padding: 4px 0;
   }
+  aside .panel-body {
+    color: var(--text);
+    font-size: 12.5px;
+  }
+  aside .panel-body p { margin: 6px 0; }
+  aside .panel-body ul, aside .panel-body ol {
+    padding-left: 20px;
+    margin: 6px 0;
+  }
+  aside .panel-body li { margin: 4px 0; }
+  aside .panel-body a { color: var(--accent); word-break: break-word; }
+  aside .panel-body code {
+    background: var(--bg);
+    color: var(--accent-warm);
+    padding: 0 4px;
+    border-radius: 3px;
+    font-size: 11px;
+  }
+  aside .panel-body h1, aside .panel-body h2, aside .panel-body h3 {
+    color: var(--accent);
+    font-size: 13px;
+    margin: 8px 0 4px 0;
+  }
+  aside .panel-body table {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 11px;
+    margin: 6px 0;
+  }
+  aside .panel-body th, aside .panel-body td {
+    border: 1px solid var(--border);
+    padding: 4px 6px;
+    text-align: left;
+  }
+  aside .panel-body th { background: var(--bg); color: var(--muted); }
+  aside .panel-body strong { color: var(--text); }
+  aside .sidebar-footer {
+    margin-top: auto;
+    padding: 10px 20px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    font-style: italic;
+  }
 
   /* ============== Main area ============== */
   main {
@@ -284,20 +328,10 @@
     <button class="refresh" id="refresh-btn" title="Refresh sidebar">↻</button>
   </div>
 
-  <section>
-    <h2>📬 Mailbox <span class="count" id="mailbox-count">0</span></h2>
-    <div id="mailbox-list"><div class="empty">No open threads.</div></div>
-  </section>
-
-  <section>
-    <h2>✓ Action Items <span class="count" id="actions-count">0</span></h2>
-    <div id="actions-list"><div class="empty">Nothing pending.</div></div>
-  </section>
-
-  <section>
-    <h2>🗂 Recent Activity <span class="count" id="recent-count">0</span></h2>
-    <div id="recent-list"><div class="empty">No recent activity yet.</div></div>
-  </section>
+  <div id="sidebar-panels">
+    <section><div class="empty">Loading…</div></section>
+  </div>
+  <div class="sidebar-footer" id="sidebar-footer">never refreshed</div>
 </aside>
 
 <!-- ============== Main chat area ============== -->
@@ -442,43 +476,56 @@
   }
 
   // ============== Sidebar polling ==============
-  function renderItems(containerId, countId, items, formatter) {
-    const c = document.getElementById(containerId);
-    const cnt = document.getElementById(countId);
-    if (!items || items.length === 0) {
-      c.innerHTML = '<div class="empty">Nothing here yet.</div>';
-      cnt.textContent = '0';
-      return;
-    }
-    cnt.textContent = items.length;
-    c.innerHTML = '';
-    items.forEach(item => {
-      const div = document.createElement('div');
-      div.className = 'item';
-      div.innerHTML = formatter(item);
-      c.appendChild(div);
-    });
+  function timeAgo(ts) {
+    if (!ts) return 'never refreshed';
+    const diff = Math.floor(Date.now() / 1000 - ts);
+    if (diff < 60) return `refreshed ${diff}s ago`;
+    if (diff < 3600) return `refreshed ${Math.floor(diff / 60)}m ago`;
+    return `refreshed ${Math.floor(diff / 3600)}h ago`;
   }
 
   async function loadSidebar() {
     try {
       const r = await fetch('/sidebar');
       const data = await r.json();
-      renderItems('mailbox-list', 'mailbox-count', data.mailbox,
-        m => `<div class="title">${m.subject || ''}</div>
-              <div class="meta">${m.from || ''}${m.unread ? ' · <strong>' + m.unread + ' new</strong>' : ''}</div>`);
-      renderItems('actions-list', 'actions-count', data.actions,
-        a => `<div class="title">${a.text || ''}</div>
-              <div class="meta">${a.source || ''}</div>`);
-      renderItems('recent-list', 'recent-count', data.recent,
-        r => `<div class="title">${r.title || ''}</div>
-              <div class="meta">${r.when || ''}</div>`);
+      const container = document.getElementById('sidebar-panels');
+      container.innerHTML = '';
+      const panels = data.panels || [];
+      if (panels.length === 0) {
+        container.innerHTML =
+          '<section><div class="empty">No panels yet. The first refresh ' +
+          'is running in the background — give it a moment, then click ↻.</div></section>';
+      } else {
+        panels.forEach(p => {
+          const section = document.createElement('section');
+          const h2 = document.createElement('h2');
+          h2.textContent = p.title || p.command || 'Panel';
+          section.appendChild(h2);
+          const body = document.createElement('div');
+          body.className = 'panel-body';
+          if (window.marked && window.DOMPurify) {
+            body.innerHTML = DOMPurify.sanitize(marked.parse(p.markdown || ''));
+          } else {
+            body.textContent = p.markdown || '';
+          }
+          section.appendChild(body);
+          container.appendChild(section);
+        });
+      }
+      document.getElementById('sidebar-footer').textContent =
+        timeAgo(data.updated_at);
     } catch (e) {
       console.warn('sidebar load failed', e);
     }
   }
 
-  document.getElementById('refresh-btn').onclick = loadSidebar;
+  document.getElementById('refresh-btn').onclick = async () => {
+    document.getElementById('sidebar-footer').textContent = 'refreshing…';
+    try {
+      await fetch('/sidebar/refresh', {method: 'POST'});
+    } catch (e) { /* ignored — refresh is slow, may time out */ }
+    await loadSidebar();
+  };
 
   loadInitial().then(() => {
     setInterval(pollAnswers, 1500);
