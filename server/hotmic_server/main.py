@@ -26,6 +26,13 @@ from hotmic_server.db import connect, default_db_path
 PACKAGE_ROOT = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_ROOT / "static"
 
+# Directories the /file endpoint is allowed to serve from. Comma-separated
+# env var of absolute paths. Default empty (no file serving) for safety.
+def _allowed_dirs() -> list[Path]:
+    raw = os.environ.get("HOTMIC_ALLOWED_IMAGE_DIRS", "")
+    return [Path(os.path.expanduser(p.strip())).resolve()
+            for p in raw.split(",") if p.strip()]
+
 app = FastAPI(title="HotMic")
 
 
@@ -48,7 +55,34 @@ def health() -> dict:
         "status": "ok",
         "backend": os.environ.get("HOTMIC_TRANSCRIBE_BACKEND", "local"),
         "whisper_loaded": transcribe_mod.is_loaded(),
+        "allowed_image_dirs": [str(p) for p in _allowed_dirs()],
     }
+
+
+@app.get("/file")
+def serve_file(path: str):
+    """Serve a local file as an image/etc. Only paths inside a directory
+    in HOTMIC_ALLOWED_IMAGE_DIRS are allowed; everything else returns 403.
+
+    Use from Claude answers like:
+      ![frame](/file?path=/home/jaish/.echoic/frames/abc.jpg)
+    """
+    from fastapi.responses import Response
+    try:
+        target = Path(os.path.expanduser(path)).resolve()
+    except (OSError, RuntimeError):
+        return Response(status_code=400)
+    allowed = _allowed_dirs()
+    if not allowed:
+        return Response(status_code=403,
+                        content=b"file serving disabled (set HOTMIC_ALLOWED_IMAGE_DIRS)")
+    if not any(str(target).startswith(str(d) + os.sep) or target == d
+               for d in allowed):
+        return Response(status_code=403,
+                        content=b"path not in HOTMIC_ALLOWED_IMAGE_DIRS")
+    if not target.exists() or not target.is_file():
+        return Response(status_code=404)
+    return FileResponse(target)
 
 
 # --- Transcription ---
