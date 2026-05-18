@@ -96,6 +96,33 @@ async def transcribe_endpoint(file: UploadFile = File(...)) -> JSONResponse:
 
 # --- Answers ---
 
+@app.post("/cancel")
+def cancel() -> JSONResponse:
+    """Abort any in-progress hotmic recording — kill pw-record + the
+    bash wrapper, remove lock + audio file. No transcription, no Claude
+    call. Safe to call any time."""
+    import subprocess as _sp
+    killed, cleaned = [], []
+    for pattern in (r"pw-record.*/tmp/hotmic/", r"pw-record.*/tmp/voice-ask/",
+                    r"bin/hotmic ", r"bin/voice-ask "):
+        try:
+            _sp.run(["pkill", "-9", "-f", pattern], check=False)
+            killed.append(pattern)
+        except (OSError, _sp.SubprocessError):
+            pass
+    from pathlib import Path as _P
+    for d in ("hotmic", "voice-ask"):
+        for f in ("recording.lock", "recording.wav", "pid"):
+            p = _P(f"/tmp/{d}/{f}")
+            if p.exists():
+                try:
+                    p.unlink()
+                    cleaned.append(str(p))
+                except OSError:
+                    pass
+    return JSONResponse({"ok": True, "killed_patterns": killed, "cleaned_files": cleaned})
+
+
 @app.post("/answer")
 def post_answer(
     question: str = Form(...),
