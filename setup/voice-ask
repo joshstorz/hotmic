@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# voice-ask: hotkey-driven voice assistant.
+#
+# Press hotkey once to start recording. Press again to stop. The audio is
+# transcribed via Echoic's /transcribe endpoint, the transcript is piped
+# to the Claude CLI with Atlas + Echoic + ZombieFox MCPs allowed, and the
+# answer is POSTed to Echoic's /assistant/answer endpoint where it shows
+# up live on http://127.0.0.1:8001/assistant
+#
+# Bind via xbindkeys to whatever hotkey you like.
+
+set -euo pipefail
+
+# --- Config ---
+ECHOIC_BASE="${ECHOIC_BASE:-http://127.0.0.1:8001}"
+TRANSCRIBE_URL="$ECHOIC_BASE/transcribe"
+ANSWER_URL="$ECHOIC_BASE/assistant/answer"
+HEALTH_URL="$ECHOIC_BASE/health"
+CLAUDE_BIN="$HOME/.local/bin/claude"
+CLAUDE_MODEL="${VOICE_ASK_MODEL:-sonnet}"
+RECORDING_DIR="/tmp/voice-ask"
+AUDIO_FILE="$RECORDING_DIR/recording.wav"
+LOCK_FILE="$RECORDING_DIR/recording.lock"
+PID_FILE="$RECORDING_DIR/pid"
+SESSION_FILE="$RECORDING_DIR/last_session_id"
+LOG_FILE="$HOME/.echoic/log/voice-ask.log"
+NOTIFY_ICON="audio-input-microphone"
+
+# Phrases that trigger a brand-new Claude session (case-insensitive).
+NEW_SESSION_REGEX='\b(new session|start over|fresh start|clear context|start fresh|reset session)\b'
+
+mkdir -p "$RECORDING_DIR" "$(dirname "$LOG_FILE")"
+
+log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG_FILE"; }
+notify() { notify-send -i "$NOTIFY_ICON" "Voice Ask" "$1" -t 1500 2>/dev/null || true; }
+
+cleanup_stale() {
+    pkill -9 -f "pw-record.*${AUDIO_FILE}" 2>/dev/null || true
+}
+
+start_recording() {
+    if [[ -f "$LOCK_FILE" ]]; then return; fi
+    cleanup_stale
+    rm -f "$AUDIO_FILE"
+    touch "$LOCK_FILE"
+    log "start"
+    notify "🎙 Recording question..."
+    pw-record --rate 16000 --channels 1 --format s16 "$AUDIO_FILE" &>/dev/null &
+    echo $! > "$PID_FILE"
+}
+
+stop_recording_and_ask() {
+    if [[ ! -f "$LOCK_FILE" ]]; then return; fi
+
+    local pid
+    pid=$(cat "$PID_FILE" 2>/dev/null || echo "")
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        kill -INT "$pid" 2>/dev/null || true
+        for _ in 1 2 3; do
+            kill -0 "$pid" 2>/dev/null || break
+        done
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    rm -f "$LOCK_FILE" "$PID_FILE"
+
+    # Pad with 0.5s silence so Whisper doesn't clip the last word.
+    local padded="$RECORDING_DIR/recording_padded.wav"
+    if /usr/bin/ffmpeg -y -i "$AUDIO_FILE" -af "apad=pad_dur=0.5" -ar 16000 -ac 1 "$padded" 2>/dev/null; then
+        mv "$padded" "$AUDIO_FILE"
+    fi
+
+    if [[ ! -f "$AUDIO_FILE" ]] || [[ $(stat -c%s "$AUDIO_FILE") -lt 1000 ]]; then
+        notify "Too short, ignored"
+        rm -f "$AUDIO_FILE"
+        return
+    fi
+
+    notify "Transcribing..."
+
+    # 1. Transcribe via Echoic
+    if ! curl -sf --max-time 1 "$HEALTH_URL" >/dev/null 2>&1; then
+        notify "Echoic endpoint not reachable"
+        log "echoic /health failed"
+        rm -f "$AUDIO_FILE"
+        return
+    fi
+
+    local transcribe_response
+    transcribe_response=$(curl -sf --max-time 60 -X POST \
+        -F "file=@${AUDIO_FILE};type=audio/wav" \
+        "$TRANSCRIBE_URL") || {
+        notify "Transcription failed"
+        log "transcribe failed"
+        rm -f "$AUDIO_FILE"
+        return
+    }
+
+    local question
+    question=$(echo "$transcribe_response" | python3 -c \
+        "import sys,json; print(json.loads(sys.stdin.read()).get('text','').strip())")
+    rm -f "$AUDIO_FILE"
+
+    if [[ -z "$question" ]]; then
+        notify "Nothing heard"
+        return
+    fi
+
+    log "question: $question"
+
+    # Detect "new session" trigger phrase; if found, clear the saved session.
+    local resume_args=()
+    if [[ "${question,,}" =~ $NEW_SESSION_REGEX ]]; then
+        log "user requested NEW session — clearing $SESSION_FILE"
+        rm -f "$SESSION_FILE"
+        notify "Starting fresh session: ${question:0:50}..."
+    elif [[ -f "$SESSION_FILE" ]]; then
+        local prev_sid
+        prev_sid=$(cat "$SESSION_FILE")
+        if [[ -n "$prev_sid" ]]; then
+            resume_args=(--resume "$prev_sid")
+            log "continuing session $prev_sid"
+            notify "Continuing (${CLAUDE_MODEL}): ${question:0:50}..."
+        else
+            notify "Asking (${CLAUDE_MODEL}): ${question:0:60}..."
+        fi
+    else
+        notify "Asking (${CLAUDE_MODEL}): ${question:0:60}..."
+    fi
+
+    # 2. Spawn Claude CLI with the allowed MCPs
+    local t_start=$(date +%s.%N)
+    local system_prompt='You are Josh'\''s voice-activated assistant.
+He just asked a spoken question and you have these tools:
+- mcp__atlas__*     : Loganix company data (orders, clients, mailbox, SPP, sieve, ops)
+- mcp__echoic__*    : Josh'\''s recent screen + audio history (the get_frame tool
+                      returns the file path of the screenshot — use it to display)
+- mcp__zombiefox__* : Firefox automation (open/close tabs, navigate, click, fill)
+- mcp__asana__*     : Asana tasks/projects
+- mcp__putty__*     : Slack history search
+- mcp__clockify__*  : Time tracking
+- mcp__insights__*  : Loganix analytics
+- Bash              : shell commands. For email + calendar, use the `gws` CLI:
+                      `gws gmail users messages send` / `gws calendar events list`
+                      Only use Bash for read-only or clearly safe actions.
+
+YOUR ANSWER IS RENDERED ON A FULL HTML PAGE (markdown + sanitized HTML
+both work). You have a rich palette beyond plain text:
+
+- Markdown: bold, italic, code, code fences, lists, headings, links
+- Images: ![alt](/assistant/file?path=/abs/path.jpg) — the Echoic
+  server serves files from ~/.echoic/frames, the HDD archive, and
+  ~/.echoic/audio directly.
+- YouTube embeds at a specific timestamp (if Josh was watching a video
+  and you know the URL + the second he was at):
+    <iframe src="https://www.youtube.com/embed/VIDEOID?start=SECONDS"></iframe>
+- Audio playback of a captured WAV chunk:
+    <audio controls src="/assistant/file?path=/home/jaish/.echoic/audio/microphone/seg_XXX.wav"></audio>
+  (Use this when Josh asks to hear something back from his memory.)
+- Video tag for any video URL.
+- Mermaid diagrams via a fenced code block:
+    ```mermaid
+    graph TD; A-->B; B-->C
+    ```
+  (Use for flow charts, sequence diagrams, simple architecture sketches.)
+- Charts via Chart.js JSON config in a fenced code block:
+    ```chart
+    {"type":"bar","data":{"labels":["A","B"],"datasets":[{"label":"x","data":[1,2]}]}}
+    ```
+  (Use when Josh asks for a graph of numbers from a tool result.)
+- Raw HTML in general (sanitized) — tables, links, formatting.
+
+Pick the right element for the question. If Josh asks "show me", lean
+on images/iframes. If he asks "graph" or "chart", use chart blocks.
+If he asks "how does X work", a mermaid diagram is often perfect.
+
+Answer in 2-4 short, conversational sentences by default. If Josh
+explicitly asks for an image or longer detail, expand naturally. If you
+used tools, say what you found.
+
+If Josh refers to "that" or "the last one" or similar, look at our
+previous exchanges in this session for context.'
+
+    local claude_output
+    claude_output=$(unset CLAUDECODE; "$CLAUDE_BIN" \
+        -p "$system_prompt
+
+User question: $question" \
+        --model "$CLAUDE_MODEL" \
+        --output-format json \
+        --max-turns 8 \
+        "${resume_args[@]}" \
+        --allowedTools "mcp__atlas__*" \
+        --allowedTools "mcp__echoic__*" \
+        --allowedTools "mcp__zombiefox__*" \
+        --allowedTools "mcp__asana__*" \
+        --allowedTools "mcp__putty__*" \
+        --allowedTools "mcp__clockify__*" \
+        --allowedTools "mcp__insights__*" \
+        --allowedTools "Bash" \
+        2>>"$LOG_FILE") || {
+        notify "Claude CLI failed (see log)"
+        log "claude failed"
+        return
+    }
+
+    # Save the session_id from the response so the next call can --resume.
+    local sid
+    sid=$(echo "$claude_output" | python3 -c "
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    print(data.get('session_id') or data.get('sessionId') or '')
+except Exception:
+    print('')
+" || echo "")
+    if [[ -n "$sid" ]]; then
+        echo -n "$sid" > "$SESSION_FILE"
+        log "saved session_id=$sid"
+    fi
+
+    local t_end=$(date +%s.%N)
+    local elapsed=$(echo "$t_end - $t_start" | bc -l)
+
+    # Parse Claude's JSON output to pull the answer text + tool usage
+    local answer tools_used
+    answer=$(echo "$claude_output" | python3 -c "
+import sys, json
+try:
+    data = json.loads(sys.stdin.read())
+    if isinstance(data, dict):
+        print(data.get('result') or data.get('content') or json.dumps(data, indent=2))
+    else:
+        print(json.dumps(data, indent=2))
+except Exception as e:
+    print(sys.stdin.read())
+")
+    tools_used=$(echo "$claude_output" | python3 -c "
+import sys, json, re
+try:
+    raw = sys.stdin.read()
+    data = json.loads(raw)
+    # Pull tool names from any structured field; fall back to scanning the raw text
+    names = []
+    for m in re.finditer(r'mcp__[a-zA-Z0-9_]+', raw):
+        names.append(m.group(0))
+    print(json.dumps(sorted(set(names))[:8]))
+except Exception:
+    print('[]')
+")
+
+    log "answer length=${#answer}, elapsed=${elapsed}s"
+
+    # 3. POST the answer back to Echoic so the page picks it up
+    curl -sf -X POST \
+        --data-urlencode "question=$question" \
+        --data-urlencode "answer=$answer" \
+        --data-urlencode "model=$CLAUDE_MODEL" \
+        --data-urlencode "tools_used=$tools_used" \
+        --data-urlencode "elapsed_seconds=$elapsed" \
+        "$ANSWER_URL" >/dev/null || {
+        notify "Failed to post answer to page"
+        log "POST answer failed"
+        return
+    }
+
+    notify "Answer ready — see assistant page"
+}
+
+case "${1:-}" in
+    start) start_recording ;;
+    stop) stop_recording_and_ask ;;
+    toggle)
+        if [[ -f "$LOCK_FILE" ]]; then
+            stop_recording_and_ask
+        else
+            start_recording
+        fi
+        ;;
+    *)
+        echo "Usage: voice-ask {start|stop|toggle}"
+        echo ""
+        echo "Records voice, transcribes via Echoic, asks Claude (model: $CLAUDE_MODEL),"
+        echo "and posts the answer to $ANSWER_URL."
+        echo ""
+        echo "Open http://127.0.0.1:8001/assistant in a browser to see answers live."
+        echo ""
+        echo "Environment:"
+        echo "  ECHOIC_BASE       default: http://127.0.0.1:8001"
+        echo "  VOICE_ASK_MODEL   default: sonnet  (try: haiku for cheap, opus for hard)"
+        exit 1
+        ;;
+esac

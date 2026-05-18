@@ -135,6 +135,35 @@
     margin: 12px 0 6px 0;
     font-size: 15px;
   }
+  .card .a iframe {
+    max-width: 100%;
+    width: 560px;
+    height: 315px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin: 8px 0;
+  }
+  .card .a audio, .card .a video {
+    display: block;
+    max-width: 100%;
+    margin: 8px 0;
+    border-radius: 6px;
+  }
+  .card .a .mermaid, .card .a .chart-wrap {
+    background: #0a0c10;
+    padding: 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    margin: 8px 0;
+    overflow-x: auto;
+  }
+  .card .a .chart-wrap { height: 320px; position: relative; }
+  .card .a .render-error {
+    color: #ff6b6b;
+    font-style: italic;
+    font-size: 12px;
+    padding: 8px;
+  }
   .card .tools {
     margin-top: 12px;
     color: var(--muted);
@@ -160,9 +189,13 @@
   <div class="empty" id="empty">No answers yet. Press your voice-ask hotkey and ask a question.</div>
 </main>
 
-<!-- Markdown + sanitized HTML rendering for answers. -->
 <script src="https://cdn.jsdelivr.net/npm/marked@13/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<script>
+  if (window.mermaid) mermaid.initialize({startOnLoad: false, theme: 'dark'});
+</script>
 
 <script>
   const feed = document.getElementById('feed');
@@ -175,6 +208,47 @@
   function fmtTime(ts) {
     const d = new Date(ts * 1000);
     return d.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  }
+
+  // After marked + DOMPurify run, replace fenced code blocks of special
+  // languages with their rendered equivalents:
+  //   ```mermaid <spec>```  → SVG diagram via mermaid.js
+  //   ```chart   <config>``` → canvas chart via Chart.js (JSON config)
+  async function enhanceCard(root) {
+    // Mermaid diagrams
+    const mermaidBlocks = root.querySelectorAll('pre code.language-mermaid');
+    for (const block of mermaidBlocks) {
+      if (!window.mermaid) break;
+      const code = block.textContent;
+      const id = 'm' + Math.random().toString(36).slice(2);
+      try {
+        const { svg } = await mermaid.render(id, code);
+        const wrap = document.createElement('div');
+        wrap.className = 'mermaid';
+        wrap.innerHTML = svg;
+        block.parentElement.replaceWith(wrap);
+      } catch (e) {
+        block.parentElement.outerHTML =
+          '<div class="render-error">mermaid: ' + e.message + '</div>';
+      }
+    }
+    // Chart.js charts
+    const chartBlocks = root.querySelectorAll('pre code.language-chart');
+    chartBlocks.forEach(block => {
+      if (!window.Chart) return;
+      try {
+        const config = JSON.parse(block.textContent);
+        const wrap = document.createElement('div');
+        wrap.className = 'chart-wrap';
+        const canvas = document.createElement('canvas');
+        wrap.appendChild(canvas);
+        block.parentElement.replaceWith(wrap);
+        new Chart(canvas, config);
+      } catch (e) {
+        block.parentElement.outerHTML =
+          '<div class="render-error">chart: ' + e.message + '</div>';
+      }
+    });
   }
 
   function makeCard(a, isNew) {
@@ -196,14 +270,17 @@
 
     const ans = document.createElement('div');
     ans.className = 'a';
-    // Render answer as markdown (with raw HTML allowed) sanitized via DOMPurify.
-    // Claude is told in the system prompt that it's writing to a Markdown/HTML page.
     if (window.marked && window.DOMPurify) {
       const rendered = window.marked.parse(a.answer || '');
       ans.innerHTML = window.DOMPurify.sanitize(rendered, {
-        ADD_TAGS: ['img'],
-        ADD_ATTR: ['src', 'alt', 'title']
+        ADD_TAGS: ['img', 'iframe', 'audio', 'video', 'source'],
+        ADD_ATTR: ['src', 'alt', 'title', 'width', 'height',
+                   'controls', 'autoplay', 'loop', 'muted', 'preload',
+                   'frameborder', 'allow', 'allowfullscreen',
+                   'sandbox', 'type', 'poster'],
+        ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|data|blob):|\/|#|\.\/)/i
       });
+      enhanceCard(ans);
     } else {
       ans.textContent = a.answer || '(empty answer)';
     }
