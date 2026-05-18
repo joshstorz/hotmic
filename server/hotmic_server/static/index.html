@@ -163,6 +163,16 @@
   }
   aside .panel-body th { background: var(--bg); color: var(--muted); }
   aside .panel-body strong { color: var(--text); }
+  /* Color spans Claude can use for urgency: <span class="danger">… */
+  aside .panel-body .danger { color: var(--bad); font-weight: 600; }
+  aside .panel-body .warn   { color: var(--accent-warm); font-weight: 600; }
+  aside .panel-body .ok     { color: var(--good); font-weight: 600; }
+  aside .panel-body .muted-text { color: var(--muted); }
+  /* Same classes available in the main chat answers too. */
+  .card .a .danger { color: var(--bad); font-weight: 600; }
+  .card .a .warn   { color: var(--accent-warm); font-weight: 600; }
+  .card .a .ok     { color: var(--good); font-weight: 600; }
+  .card .a .muted-text { color: var(--muted); }
   aside .sidebar-footer {
     margin-top: auto;
     padding: 10px 20px;
@@ -418,11 +428,11 @@
     if (window.marked && window.DOMPurify) {
       const rendered = window.marked.parse(a.answer || '');
       ans.innerHTML = window.DOMPurify.sanitize(rendered, {
-        ADD_TAGS: ['img', 'iframe', 'audio', 'video', 'source'],
+        ADD_TAGS: ['img', 'iframe', 'audio', 'video', 'source', 'span'],
         ADD_ATTR: ['src', 'alt', 'title', 'width', 'height',
                    'controls', 'autoplay', 'loop', 'muted', 'preload',
                    'frameborder', 'allow', 'allowfullscreen',
-                   'sandbox', 'type', 'poster'],
+                   'sandbox', 'type', 'poster', 'class'],
         ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|data|blob):|\/|#|\.\/)/i
       });
       enhanceCard(ans);
@@ -504,7 +514,10 @@
           const body = document.createElement('div');
           body.className = 'panel-body';
           if (window.marked && window.DOMPurify) {
-            body.innerHTML = DOMPurify.sanitize(marked.parse(p.markdown || ''));
+            body.innerHTML = DOMPurify.sanitize(marked.parse(p.markdown || ''), {
+              ADD_TAGS: ['span'],
+              ADD_ATTR: ['class']
+            });
           } else {
             body.textContent = p.markdown || '';
           }
